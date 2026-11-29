@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Lumora Welcome Center (first run)
+Comment=Welcome to Lumora
+TryExec=/usr/bin/lumora-welcome
+Exec=/usr/bin/lumora-welcome --first-run
+Icon=org.lumora.Welcome
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=5

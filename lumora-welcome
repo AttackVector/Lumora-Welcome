@@ -1,0 +1,1166 @@
+#!/usr/bin/env python3
+"""Lumora Welcome Center: first-run setup, desktop tour, drivers, and software."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "org.lumora.Welcome"
+DATA_FILE = os.environ.get("LUMORA_WELCOME_DATA", "/usr/share/lumora-welcome/software.json")
+LAYOUT_IMAGE_DIR = "/usr/share/lumora-welcome/layouts"
+EXTENSIONS = {
+    "dock": "dash-to-dock@micxgx.gmail.com",
+    "panel": "dash-to-panel@jderose9.github.com",
+    "arcmenu": "arcmenu@arcmenu.com",
+    "kiwi": "kiwi@kemma",
+    "kiwimenu": "kiwimenu@kemma",
+    "vitals": "Vitals@CoreCoding.com",
+    "emoji": "emoji-copy@felipeftn",
+    "simple": "simplepleasures@somepaulo.github.io",
+    "wobbly": "compiz-windows-effect@hermes83.github.com",
+    "magic": "compiz-alike-magic-lamp-effect@hermes83.github.com",
+}
+# User-controlled on the Optional Features page; layout switching leaves them alone.
+OPTIONAL_FEATURES = [
+    ("vitals", "Vitals", "Show system usage information in the top bar."),
+    ("emoji", "Emoji Picker", "Use Emoji Copy to access and copy emoji."),
+    ("wobbly", "Wobbly Windows", "Windows wobble when you move them."),
+    ("magic", "Magic Lamp", "Minimized windows are sucked into the dock like a genie lamp."),
+]
+LAYOUT_SCRIPT = os.environ.get("LUMORA_LAYOUT_SCRIPT", "/usr/bin/lumora-layout")
+LOGO_CANDIDATES = [
+    os.environ.get("LUMORA_WELCOME_LOGO", ""),
+    "/usr/share/lumora-welcome/lumora-icon.png",
+    "/usr/share/lumora-welcome/logo.svg",
+    "/usr/share/lumora-welcome/logo.png",
+    "/usr/share/pixmaps/lumora-logo.svg",
+]
+STATE_DIR = os.path.join(GLib.get_user_config_dir(), "lumora-welcome")
+DONE_FILE = os.path.join(STATE_DIR, "done")
+# Marks a layout waiting for a log out; ignored once the login session changes.
+LAYOUT_PENDING_FILE = os.path.join(GLib.get_user_runtime_dir(), "lumora-layout-pending")
+FLATHUB_URL = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+
+CSS = """
+.lumora-title { font-size: 28pt; font-weight: 800; }
+.lumora-sub { opacity: 0.82; font-size: 12pt; }
+.lumora-menu-title { font-size: 15pt; font-weight: 600; }
+.lumora-menu-button { min-height: 42px; }
+.lumora-footer { padding: 8px 14px; border-top: 1px solid alpha(currentColor, 0.18); }
+.lumora-logo-halo { padding: 18px; border-radius: 999px; background: alpha(#86a94f, 0.13); }
+"""
+
+# Runs as root through pkexec, so there is a single password prompt.
+# Each argument looks like "apt-install:pkg1 pkg2" or "snap-remove:name".
+ROOT_SCRIPT = r"""
+export DEBIAN_FRONTEND=noninteractive
+rc=0
+updated=0
+for op in "$@"; do
+  kind=${op%%:*}
+  arg=${op#*:}
+  case "$kind" in
+    apt-install)
+      if [ "$updated" = 0 ]; then apt-get update; updated=1; fi
+      echo "== Installing: $arg"
+      apt-get install -y $arg || { echo "FAILED: $arg"; rc=1; } ;;
+    driver-install)
+      if ! command -v ubuntu-drivers >/dev/null 2>&1; then
+        echo "Installing Ubuntu driver detection support..."
+        apt-get update && apt-get install -y ubuntu-drivers-common || { echo "Could not install ubuntu-drivers-common"; exit 1; }
+      fi
+      apt-get update || { echo "Package list update failed"; exit 1; }
+      echo "== Installing the recommended proprietary graphics driver"
+      ubuntu-drivers install || { echo "NVIDIA/graphics driver installation failed"; rc=1; } ;;
+    apt-remove)
+      echo "== Removing: $arg"
+      apt-get remove -y $arg || { echo "FAILED: $arg"; rc=1; } ;;
+    snap-install)
+      echo "== Installing snap: $arg"
+      snap install $arg || { echo "FAILED: $arg"; rc=1; } ;;
+    snap-remove)
+      echo "== Removing snap: $arg"
+      snap remove $arg || { echo "FAILED: $arg"; rc=1; } ;;
+  esac
+done
+exit $rc
+"""
+
+
+def mark_done():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(DONE_FILE, "w", encoding="utf-8") as f:
+        f.write("1\n")
+
+
+def session_key():
+    """Identifies the current login session; changes on every log out / log in.
+
+    Combines the logind session id with the start time of this user's gnome-shell.
+    Returns "" if neither can be determined."""
+    parts = [os.environ.get("XDG_SESSION_ID", "")]
+    try:
+        pids = out(["pgrep", "-u", str(os.getuid()), "-x", "gnome-shell"]).split()
+        if pids:
+            with open(f"/proc/{pids[0]}/stat", encoding="utf-8") as f:
+                # field 22 (starttime) counted after the ")" that closes the command name
+                parts.append(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, IndexError):
+        pass
+    return ":".join(parts) if any(parts) else ""
+
+
+def pending_layout():
+    """Layout chosen in this login session that is waiting for a log out, else None."""
+    try:
+        with open(LAYOUT_PENDING_FILE, encoding="utf-8") as f:
+            name, _, key = f.read().partition("\n")
+    except OSError:
+        return None
+    key = key.strip()
+    if name.strip() and key and key == session_key():
+        return name.strip()
+    try:
+        os.remove(LAYOUT_PENDING_FILE)  # stale: from an earlier login session
+    except OSError:
+        pass
+    return None
+
+
+def set_pending_layout(name):
+    key = session_key()
+    if not key:
+        return  # cannot tell sessions apart; do not lock the buttons
+    try:
+        with open(LAYOUT_PENDING_FILE, "w", encoding="utf-8") as f:
+            f.write(f"{name}\n{key}\n")
+    except OSError:
+        pass
+
+
+def load_catalog():
+    with open(DATA_FILE, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def out(cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return r.stdout if r.returncode == 0 else ""
+    except FileNotFoundError:
+        return ""
+
+
+def gather_state():
+    """One query per package system instead of one per app."""
+    apt, flat, snap = set(), set(), set()
+    for line in out(["dpkg-query", "-W", "-f=${Package}\t${Status}\n"]).splitlines():
+        name, _, status = line.partition("\t")
+        if status.endswith("installed") and "not-installed" not in status:
+            apt.add(name)
+    for line in out(["flatpak", "list", "--app", "--columns=application"]).splitlines():
+        if line.strip():
+            flat.add(line.strip())
+    for line in out(["snap", "list"]).splitlines()[1:]:
+        if line.strip():
+            snap.add(line.split()[0])
+    return {"apt": apt, "flatpak": flat, "snap": snap}
+
+
+def is_installed(item, state):
+    t = item["type"]
+    if t == "apt":
+        return item["packages"][0] in state["apt"]
+    if t == "flatpak":
+        return item["id"] in state["flatpak"]
+    if t == "snap":
+        return item["snap"] in state["snap"]
+    return False
+
+
+def find_logo():
+    for path in LOGO_CANDIDATES:
+        if path and os.path.exists(path):
+            return path
+    return None
+
+
+class Row:
+    def __init__(self, widget, item, installed, base_subtitle, cat):
+        self.widget = widget
+        self.item = item
+        self.installed = installed
+        self.base = base_subtitle
+        self.cat = cat
+        self.search = (item["name"] + " " + item.get("description", "")).lower()
+
+
+class Cat:
+    def __init__(self, expander, name):
+        self.expander = expander
+        self.name = name
+        self.rows = []
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app, catalog, first_run):
+        super().__init__(application=app, title="Lumora Welcome Center",
+                         default_width=980, default_height=680)
+        self.catalog = catalog
+        self.rows = []
+        self.cats = []
+        self.pack_checks = []  # (CheckButton, pack)
+        self.running = False
+        self.state = gather_state()
+        self.from_welcome = True
+        self.tutorial_index = 0
+        self.nvidia_detected = self.detect_nvidia()
+        self.task_kind = "software"
+
+        provider = Gtk.CssProvider()
+        try:
+            provider.load_from_string(CSS)
+        except AttributeError:
+            provider.load_from_data(CSS.encode())
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.stack.add_named(self.build_welcome(), "welcome")
+        self.stack.add_named(self.build_tutorial(), "tutorial")
+        self.stack.add_named(self.build_drivers(), "drivers")
+        self.stack.add_named(self.build_app_support(), "app-support")
+        self.stack.add_named(self.build_layouts(), "layouts")
+        self.stack.add_named(self.build_optional_features(), "optional-features")
+        self.stack.add_named(self.build_choose(), "choose")
+        self.stack.add_named(self.build_progress(), "progress")
+
+        header = Adw.HeaderBar()
+        self.back_btn = Gtk.Button(icon_name="go-previous-symbolic", visible=False)
+        self.back_btn.connect("clicked", lambda *_: self.stack.set_visible_child_name("welcome"))
+        header.pack_start(self.back_btn)
+        self.stack.connect("notify::visible-child-name", self.on_page_changed)
+
+        view = Adw.ToolbarView()
+        view.add_top_bar(header)
+        view.set_content(self.stack)
+        self.set_content(view)
+
+        self.stack.set_visible_child_name("welcome")
+
+    def on_page_changed(self, *_):
+        page = self.stack.get_visible_child_name()
+        self.back_btn.set_visible(page in ("choose", "tutorial", "drivers", "app-support", "layouts", "optional-features") and self.from_welcome)
+
+    # ---------- page 0: main menu ----------
+    def build_welcome(self):
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        heading = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8,
+                          margin_start=16, margin_end=16, margin_top=8, margin_bottom=8)
+        heading_label = Gtk.Label(label="Main Menu", xalign=0)
+        heading_label.add_css_class("lumora-menu-title")
+        heading.append(heading_label)
+        root.append(heading)
+        root.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                       hexpand=True, vexpand=True, margin_start=24, margin_end=24,
+                       margin_top=12, margin_bottom=12)
+        brand = Gtk.Label(label=self.catalog.get("brand_title", "Lumora"))
+        brand.add_css_class("lumora-title")
+        tagline = Gtk.Label(label=self.catalog.get(
+            "welcome_text", "Choose an option to discover your new operating system."),
+            wrap=True, justify=Gtk.Justification.CENTER)
+        tagline.add_css_class("lumora-sub")
+        body.append(brand)
+        body.append(tagline)
+        body.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        menu = Gtk.Grid(column_spacing=18, row_spacing=7, hexpand=True, vexpand=True)
+        left_items = [
+            ("Introduction", "help-about-symbolic", "intro"),
+            ("Desktop Tour", "computer-symbolic", "tutorial"),
+            ("Hardware & Drivers", "preferences-desktop-peripherals-symbolic", "drivers"),
+            ("App Support", "applications-system-symbolic", "app-support"),
+            ("Community", "system-users-symbolic", "community"),
+            ("Desktop Layouts", "preferences-desktop-display-symbolic", "layouts"),
+        ]
+        right_items = [
+            ("Features", "starred-symbolic", "features"),
+            ("Getting Started", "dialog-information-symbolic", "getting-started"),
+            ("Browser Selection", "web-browser-symbolic", "browsers"),
+            ("Software", "applications-other-symbolic", "software"),
+            ("Change Theme", "applications-graphic-symbolic", "theme"),
+            ("Optional Features", "applications-utilities-symbolic", "optional-features"),
+        ]
+        for col, items in ((0, left_items), (2, right_items)):
+            for row, (label, icon, action) in enumerate(items):
+                button = Gtk.Button()
+                button.add_css_class("lumora-menu-button")
+                inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10,
+                                margin_start=8, margin_end=8)
+                image = Gtk.Image.new_from_icon_name(icon)
+                image.set_pixel_size(22)
+                text = Gtk.Label(label=label, hexpand=True)
+                if col == 0:
+                    text.set_xalign(0)
+                    inner.append(image)
+                    inner.append(text)
+                else:
+                    text.set_xalign(1)
+                    inner.append(text)
+                    inner.append(image)
+                button.set_child(inner)
+                button.connect("clicked", self.on_menu_action, action)
+                if action in ("getting-started", "software"):
+                    button.add_css_class("suggested-action")
+                menu.attach(button, col, row, 1, 1)
+
+        logo_path = find_logo()
+        if logo_path:
+            logo = Gtk.Picture.new_for_filename(logo_path)
+            logo.set_content_fit(Gtk.ContentFit.CONTAIN)
+            logo.set_size_request(176, 176)
+        else:
+            logo = Gtk.Image.new_from_icon_name("computer-symbolic")
+            logo.set_pixel_size(150)
+        logo_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                           halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER,
+                           hexpand=True, vexpand=True)
+        logo_box.add_css_class("lumora-logo-halo")
+        logo_box.append(logo)
+        menu.attach(logo_box, 1, 0, 1, 6)
+        for col in range(3):
+            menu.set_column_homogeneous(False)
+        menu.set_column_homogeneous(False)
+        menu.set_hexpand(True)
+        menu.set_vexpand(True)
+        body.append(menu)
+        root.append(body)
+
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8,
+                         margin_start=12, margin_end=12, margin_top=7, margin_bottom=7)
+        footer.add_css_class("lumora-footer")
+        for icon, uri, tip in [
+            ("applications-system-symbolic", "https://projectlumora.com", "Lumora website"),
+            ("user-available-symbolic", "https://discord.gg/73hWZujgpW", "Community"),
+        ]:
+            social = Gtk.Button(icon_name=icon, tooltip_text=tip)
+            social.add_css_class("flat")
+            social.connect("clicked", lambda _b, url=uri: Gio.AppInfo.launch_default_for_uri(url, None))
+            footer.append(social)
+        footer_spacer = Gtk.Box(hexpand=True)
+        footer.append(footer_spacer)
+        close = Gtk.Button(label="Close")
+        close.add_css_class("suggested-action")
+        close.connect("clicked", self.on_close_menu)
+        footer.append(close)
+        root.append(footer)
+        return root
+
+    def on_close_menu(self, *_):
+        mark_done()
+        self.close()
+
+    def on_menu_action(self, _button, action):
+        if action == "software":
+            self.stack.set_visible_child_name("choose")
+            return
+        if action == "tutorial":
+            self.stack.set_visible_child_name("tutorial")
+            return
+        if action == "drivers":
+            self.refresh_driver_status()
+            self.stack.set_visible_child_name("drivers")
+            return
+        if action == "app-support":
+            self.refresh_wine_status()
+            self.stack.set_visible_child_name("app-support")
+            return
+        if action == "layouts":
+            self.stack.set_visible_child_name("layouts")
+            return
+        if action == "optional-features":
+            self.refresh_optional_features()
+            self.stack.set_visible_child_name("optional-features")
+            return
+        if action == "browsers":
+            self.stack.set_visible_child_name("choose")
+            self.search.set_text("browser")
+            return
+        if action == "theme":
+            self.launch_settings("gnome-appearance-panel", "appearance")
+            return
+        links = {
+            "community": "https://projectlumora.com/blog/",
+            "involved": "https://projectlumora.com/#involved",
+        }
+        if action in links:
+            Gio.AppInfo.launch_default_for_uri(links[action], None)
+            return
+        pages = {
+            "intro": ("Welcome to Lumora", "Lumora is your desktop, designed to be comfortable, useful, and yours."),
+            "features": ("Lumora features", "Explore your desktop, choose your apps, and personalize the experience. You can return here any time."),
+            "getting-started": ("Getting started", "Take the Desktop Tour, check Hardware & Drivers, or choose optional applications in Software."),
+        }
+        title, message = pages.get(action, ("Lumora", "Welcome to Lumora."))
+        dialog = Adw.MessageDialog(transient_for=self, heading=title, body=message)
+        dialog.add_response("ok", "OK")
+        dialog.present()
+
+    def detect_nvidia(self):
+        """Detect NVIDIA PCI devices without requiring lspci to be installed."""
+        try:
+            for path in __import__("glob").glob("/sys/bus/pci/devices/*/vendor"):
+                try:
+                    if Path(path).read_text().strip().lower() == "0x10de":
+                        return True
+                except OSError:
+                    pass
+        except Exception:
+            pass
+        return "10de:" in out(["lspci", "-nn"]).lower()
+
+    def build_tutorial(self):
+        self.tutorial_steps = [
+            ("view-app-grid-symbolic", "Open Activities", "Press the Super key or move your pointer to the Activities corner to see open windows and search your computer."),
+            ("view-grid-symbolic", "Find your applications", "Open the application grid to browse installed apps. You can also type an app name in the Activities search."),
+            ("preferences-system-symbolic", "Use Quick Settings", "Open the top-right system menu to manage Wi-Fi, Bluetooth, sound, power, and other quick controls."),
+            ("folder-symbolic", "Manage your files", "Open Files to browse your Home folder, Downloads, documents, removable drives, and network locations."),
+            ("applications-graphic-symbolic", "Customize Lumora", "Open Settings to adjust appearance, displays, keyboard shortcuts, accessibility, and other desktop preferences."),
+            ("Bazaar", "Install more software", "Return to Lumora Welcome Center and choose Software to browse optional apps, including Wine, or use the Bazaar! ."),
+        ]
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16,
+                        margin_top=24, margin_bottom=24, margin_start=28, margin_end=28)
+        title = Gtk.Label(label="Explore your Lumora desktop")
+        title.add_css_class("lumora-title")
+        subtitle = Gtk.Label(label="A quick interactive tour of the essentials.", wrap=True)
+        subtitle.add_css_class("lumora-sub")
+        outer.append(title)
+        outer.append(subtitle)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
+                       vexpand=True, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        card.set_size_request(560, 300)
+        self.tutorial_icon = Gtk.Image.new_from_icon_name("computer-symbolic")
+        self.tutorial_icon.set_pixel_size(76)
+        self.tutorial_heading = Gtk.Label(label="")
+        self.tutorial_heading.add_css_class("title-1")
+        self.tutorial_heading.set_wrap(True)
+        self.tutorial_description = Gtk.Label(label="", wrap=True, justify=Gtk.Justification.CENTER)
+        self.tutorial_description.set_max_width_chars(65)
+        self.tutorial_description.add_css_class("dim-label")
+        self.tutorial_counter = Gtk.Label(label="")
+        self.tutorial_counter.add_css_class("caption")
+        card.append(self.tutorial_icon)
+        card.append(self.tutorial_heading)
+        card.append(self.tutorial_description)
+        card.append(self.tutorial_counter)
+        outer.append(card)
+        nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10,
+                      halign=Gtk.Align.CENTER)
+        self.tutorial_prev = Gtk.Button(label="Previous")
+        self.tutorial_prev.connect("clicked", self.tutorial_previous)
+        self.tutorial_next = Gtk.Button(label="Next")
+        self.tutorial_next.add_css_class("suggested-action")
+        self.tutorial_next.connect("clicked", self.tutorial_next_step)
+        nav.append(self.tutorial_prev)
+        nav.append(self.tutorial_next)
+        outer.append(nav)
+        self.update_tutorial()
+        return outer
+
+    def update_tutorial(self):
+        icon, heading, description = self.tutorial_steps[self.tutorial_index]
+        self.tutorial_icon.set_from_icon_name(icon)
+        self.tutorial_heading.set_text(heading)
+        self.tutorial_description.set_text(description)
+        self.tutorial_counter.set_text(f"Step {self.tutorial_index + 1} of {len(self.tutorial_steps)}")
+        self.tutorial_prev.set_sensitive(self.tutorial_index > 0)
+        self.tutorial_next.set_label("Finish" if self.tutorial_index == len(self.tutorial_steps) - 1 else "Next")
+
+    def tutorial_previous(self, *_):
+        self.tutorial_index = max(0, self.tutorial_index - 1)
+        self.update_tutorial()
+
+    def tutorial_next_step(self, *_):
+        if self.tutorial_index >= len(self.tutorial_steps) - 1:
+            self.stack.set_visible_child_name("welcome")
+            return
+        self.tutorial_index += 1
+        self.update_tutorial()
+
+    def build_drivers(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16,
+                        margin_top=24, margin_bottom=24, margin_start=28, margin_end=28)
+        title = Gtk.Label(label="Hardware & Drivers")
+        title.add_css_class("lumora-title")
+        subtitle = Gtk.Label(label="Check your graphics hardware and install recommended drivers.", wrap=True)
+        subtitle.add_css_class("lumora-sub")
+        outer.append(title)
+        outer.append(subtitle)
+        group = Adw.PreferencesGroup(title="Graphics drivers")
+        self.driver_row = Adw.ActionRow(title="NVIDIA graphics driver",
+                                        subtitle="Checking your hardware…")
+        self.driver_row.add_prefix(Gtk.Image.new_from_icon_name("nvidia.svg"))
+        self.driver_button = Gtk.Button(label="Install recommended driver", valign=Gtk.Align.CENTER)
+        self.driver_button.add_css_class("suggested-action")
+        self.driver_button.connect("clicked", self.on_install_nvidia)
+        self.driver_row.add_suffix(self.driver_button)
+        self.driver_row.set_activatable_widget(self.driver_button)
+        group.add(self.driver_row)
+        outer.append(group)
+        note = Gtk.Label(label="Driver installation requires administrator approval and an internet connection. A restart may be required afterward.", wrap=True, xalign=0)
+        note.add_css_class("dim-label")
+        outer.append(note)
+        self.refresh_driver_status()
+        return outer
+
+    def refresh_driver_status(self):
+        if not hasattr(self, "driver_row"):
+            return
+        self.nvidia_detected = self.detect_nvidia()
+        if not self.nvidia_detected:
+            self.driver_row.set_subtitle("No NVIDIA graphics hardware detected on this computer.")
+            self.driver_button.set_sensitive(False)
+            self.driver_button.set_label("Not applicable")
+        elif any(x.startswith("nvidia-driver-") for x in self.state["apt"]):
+            self.driver_row.set_subtitle("An NVIDIA driver package is already installed. You can still check for a newer recommendation through Ubuntu's driver tools.")
+            self.driver_button.set_sensitive(True)
+            self.driver_button.set_label("Install / update recommended driver")
+        else:
+            self.driver_row.set_subtitle("NVIDIA graphics hardware detected. Ubuntu can select a compatible proprietary driver.")
+            self.driver_button.set_sensitive(True)
+            self.driver_button.set_label("Install recommended driver")
+
+    def extension_enabled(self, uuid):
+        enabled = out(["gnome-extensions", "list", "--enabled"]).splitlines()
+        return uuid in enabled
+
+    def set_extension(self, uuid, enabled):
+        action = "enable" if enabled else "disable"
+        try:
+            result = subprocess.run(["gnome-extensions", action, uuid],
+                                    capture_output=True, text=True, timeout=20)
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout).strip()
+                raise RuntimeError(detail or f"Could not {action} {uuid}")
+            return True
+        except Exception as exc:
+            raise RuntimeError(f"{uuid}: {exc}") from exc
+
+    def show_extension_result(self, heading, errors):
+        body = "Changes applied. Some extensions may need a moment to update."
+        if errors:
+            body = "Some changes could not be applied:\n" + "\n".join(errors)
+        dialog = Adw.MessageDialog(transient_for=self, heading=heading, body=body)
+        dialog.add_response("ok", "OK")
+        dialog.present()
+
+    def apply_layout(self, name):
+        """Reset-and-apply: same result every time, whatever layout was active before."""
+        if getattr(self, "layout_busy", False) or pending_layout():
+            return
+        self.layout_busy = True
+        self.refresh_layout_buttons()
+        threading.Thread(target=self.layout_worker, args=(name,), daemon=True).start()
+
+    def layout_worker(self, name):
+        errors = []
+        try:
+            r = subprocess.run([LAYOUT_SCRIPT, name], capture_output=True, text=True, timeout=60)
+            if r.returncode != 0:
+                errors = [l for l in (r.stdout + r.stderr).splitlines() if "FAILED" in l or "rror" in l] \
+                         or [f"lumora-layout exited with code {r.returncode}"]
+        except Exception as exc:
+            errors = [f"Could not run {LAYOUT_SCRIPT}: {exc}"]
+        GLib.idle_add(self.layout_done, name, errors)
+
+    def layout_done(self, name, errors):
+        self.layout_busy = False
+        if errors:
+            self.refresh_layout_buttons()
+            self.show_extension_result(f"{name} layout", errors)
+            return False
+        set_pending_layout(name)
+        self.refresh_layout_buttons()
+        # Panel and dock extensions cannot always be unloaded cleanly in a running
+        # GNOME session, so a log out is what finishes applying the layout.
+        dialog = Adw.MessageDialog(
+            transient_for=self, heading=f"{name} layout selected",
+            body="Log out and back in to finish applying the layout cleanly. "
+                 "Save your work first.")
+        dialog.add_response("later", "Later")
+        dialog.add_response("logout", "Log out now")
+        dialog.set_response_appearance("logout", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("logout")
+        dialog.set_close_response("later")
+        dialog.connect("response", self.on_layout_logout)
+        dialog.present()
+        return False
+
+    def on_layout_logout(self, _dialog, response):
+        if response == "logout":
+            self.log_out()
+
+    def log_out(self, *_):
+        subprocess.Popen(["gnome-session-quit", "--logout", "--no-prompt"])
+
+    def refresh_layout_buttons(self):
+        if not hasattr(self, "layout_buttons"):
+            return
+        pending = pending_layout()
+        busy = getattr(self, "layout_busy", False)
+        for name, button in self.layout_buttons.items():
+            button.set_sensitive(not pending and not busy)
+            if pending == name:
+                button.set_label(f"{name} selected")
+            elif busy:
+                button.set_label(f"Use {name}")
+            else:
+                button.set_label(f"Use {name}")
+        self.layout_pending_box.set_visible(bool(pending))
+        if pending:
+            self.layout_pending_label.set_text(
+                f"{pending} layout selected. Log out and back in to finish; "
+                "other layouts unlock after you log back in.")
+
+    def build_layouts(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                        margin_top=18, margin_bottom=20, margin_start=22, margin_end=22)
+        title = Gtk.Label(label="Desktop Layouts")
+        title.add_css_class("lumora-title")
+        outer.append(title)
+        sub = Gtk.Label(label="Choose the desktop arrangement you want to use.", wrap=True)
+        sub.add_css_class("lumora-sub")
+        outer.append(sub)
+        self.layout_buttons = {}
+        grid = Gtk.Grid(column_spacing=14, row_spacing=14, column_homogeneous=True)
+        cards = [
+            ("Lumora", "Default Layout", "lumora-default.png", "The standard Lumora desktop with a centered dock."),
+            ("Cupertino", "macOS-inspired Layout", "cupertino.png", "A dock-focused desktop with Kiwi and Kiwi Menu."),
+            ("Redmond", "Windows-inspired Layout", "redmond.png", "A panel and application menu layout."),
+        ]
+        for i, (name, subtitle, image_name, desc) in enumerate(cards):
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7,
+                           margin_top=8, margin_bottom=8, margin_start=8, margin_end=8)
+            card.add_css_class("card")
+            image_path = os.path.join(LAYOUT_IMAGE_DIR, image_name)
+            if os.path.exists(image_path):
+                picture = Gtk.Picture.new_for_filename(image_path)
+                picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+                picture.set_size_request(260, 145)
+                card.append(picture)
+            heading = Gtk.Label(label=name, xalign=0)
+            heading.add_css_class("heading")
+            card.append(heading)
+            card.append(Gtk.Label(label=subtitle, xalign=0, wrap=True))
+            card.append(Gtk.Label(label=desc, xalign=0, wrap=True))
+            preview = Gtk.Button(label="Preview")
+            preview.connect("clicked", self.preview_layout, image_path, name)
+            apply_btn = Gtk.Button(label=f"Use {name}")
+            apply_btn.add_css_class("suggested-action")
+            apply_btn.connect("clicked", lambda _b, n=name: self.apply_layout(n))
+            self.layout_buttons[name] = apply_btn
+            card.append(preview)
+            card.append(apply_btn)
+            grid.attach(card, i, 0, 1, 1)
+        outer.append(grid)
+        self.layout_pending_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, visible=False)
+        self.layout_pending_label = Gtk.Label(label="", wrap=True, xalign=0, hexpand=True)
+        self.layout_pending_box.append(self.layout_pending_label)
+        logout_btn = Gtk.Button(label="Log out now", valign=Gtk.Align.CENTER)
+        logout_btn.add_css_class("suggested-action")
+        logout_btn.connect("clicked", self.log_out)
+        self.layout_pending_box.append(logout_btn)
+        outer.append(self.layout_pending_box)
+        note = Gtk.Label(label="Switching layouts resets the dock, panel and menu extensions, then applies the one you chose. Optional Features and other GNOME extensions are left as they are.", wrap=True, xalign=0)
+        note.add_css_class("dim-label")
+        outer.append(note)
+        self.refresh_layout_buttons()
+        return outer
+
+    def preview_layout(self, _button, image_path, name):
+        if not os.path.exists(image_path):
+            return
+        dialog = Adw.MessageDialog(transient_for=self, heading=f"{name} preview", body="Preview of this Lumora desktop layout.")
+        picture = Gtk.Picture.new_for_filename(image_path)
+        picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+        picture.set_size_request(900, 500)
+        dialog.set_extra_child(picture)
+        dialog.add_response("close", "Close")
+        dialog.present()
+
+    def build_optional_features(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                        margin_top=22, margin_bottom=22, margin_start=28, margin_end=28)
+        title = Gtk.Label(label="Optional Features")
+        title.add_css_class("lumora-title")
+        outer.append(title)
+        sub = Gtk.Label(label="Turn optional desktop features on or off. These preferences stay independent of your selected layout.", wrap=True)
+        sub.add_css_class("lumora-sub")
+        outer.append(sub)
+        group = Adw.PreferencesGroup(title="Personalize your desktop")
+        self.optional_rows = {}
+        self.optional_handlers = {}
+        for key, label, description in OPTIONAL_FEATURES:
+            row = Adw.SwitchRow(title=label, subtitle=description)
+            self.optional_handlers[key] = row.connect("notify::active", self.on_optional_toggled, key)
+            self.optional_rows[key] = row
+            group.add(row)
+        outer.append(group)
+        always = Gtk.Label(label="Simple Pleasures is always kept enabled. Other GNOME system extensions are not changed.", wrap=True, xalign=0)
+        always.add_css_class("dim-label")
+        outer.append(always)
+        self.refresh_optional_features()
+        return outer
+
+    def refresh_optional_features(self):
+        if not hasattr(self, "optional_rows"):
+            return
+        enabled = set(out(["gnome-extensions", "list", "--enabled"]).splitlines())
+        for key, row in self.optional_rows.items():
+            row.handler_block(self.optional_handlers[key])
+            row.set_active(EXTENSIONS[key] in enabled)
+            row.handler_unblock(self.optional_handlers[key])
+
+    def on_optional_toggled(self, row, _pspec, key):
+        desired = row.get_active()
+        try:
+            self.set_extension(EXTENSIONS[key], desired)
+        except Exception as exc:
+            row.handler_block(self.optional_handlers[key])
+            row.set_active(not desired)
+            row.handler_unblock(self.optional_handlers[key])
+            self.show_extension_result("Could not change feature", [str(exc)])
+
+    def build_app_support(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16,
+                        margin_top=24, margin_bottom=24, margin_start=28, margin_end=28)
+        title = Gtk.Label(label="App Support")
+        title.add_css_class("lumora-title")
+        subtitle = Gtk.Label(
+            label="Enable support for running compatible Windows applications on Lumora.",
+            wrap=True)
+        subtitle.add_css_class("lumora-sub")
+        outer.append(title)
+        outer.append(subtitle)
+
+        group = Adw.PreferencesGroup(title="Windows application support")
+        self.wine_row = Adw.SwitchRow(
+            title="Wine compatibility layer",
+            subtitle="Install Wine Stable from your configured WineHQ repository.")
+        self.wine_row.add_prefix(Gtk.Image.new_from_icon_name("applications-games-symbolic"))
+        self.wine_switch_handler = self.wine_row.connect("notify::active", self.on_wine_toggled)
+        group.add(self.wine_row)
+        outer.append(group)
+
+        note = Gtk.Label(
+            label="Installing or removing Wine requires administrator approval and an internet connection.",
+            wrap=True, xalign=0)
+        note.add_css_class("dim-label")
+        outer.append(note)
+        self.refresh_wine_status()
+        return outer
+
+    def refresh_wine_status(self):
+        if not hasattr(self, "wine_row"):
+            return
+        self.wine_row.handler_block(self.wine_switch_handler)
+        installed = "winehq-stable" in self.state["apt"]
+        self.wine_row.set_active(installed)
+        self.wine_row.set_subtitle(
+            "Wine Stable is installed." if installed else
+            "Install Wine Stable from your configured WineHQ repository.")
+        self.wine_row.handler_unblock(self.wine_switch_handler)
+
+    def on_wine_toggled(self, row, _pspec):
+        installing = row.get_active()
+        installed = "winehq-stable" in self.state["apt"]
+        if installing == installed:
+            return
+        if installing:
+            heading = "Install Wine support?"
+            body = "Lumora will install winehq-stable from your configured WineHQ repository. Administrator approval and an internet connection are required."
+            response_id, response_label = "install", "Install Wine"
+        else:
+            heading = "Uninstall Wine support?"
+            body = "Lumora will remove the winehq-stable package. Other packages and Windows applications you installed separately may remain. Administrator approval is required."
+            response_id, response_label = "remove", "Uninstall Wine"
+        dialog = Adw.MessageDialog(transient_for=self, heading=heading, body=body)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response(response_id, response_label)
+        dialog.set_response_appearance(response_id, Adw.ResponseAppearance.DESTRUCTIVE if not installing else Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response(response_id)
+        dialog.set_close_response("cancel")
+        dialog.connect("response", self.on_wine_confirm, installing)
+        dialog.present()
+
+    def on_wine_confirm(self, dialog, response, installing):
+        if response not in ("install", "remove"):
+            self.wine_row.set_active(not installing)
+            return
+        self.task_kind = "wine" if installing else "wine-remove"
+        self.from_welcome = False
+        self.stack.set_visible_child_name("progress")
+        self.running = True
+        self.bar.set_visible(True)
+        GLib.timeout_add(120, self.pulse)
+        threading.Thread(target=self.wine_worker, args=(installing,), daemon=True).start()
+
+    def wine_worker(self, installing):
+        operation = "apt-install:winehq-stable" if installing else "apt-remove:winehq-stable"
+        result = self.run(["pkexec", "sh", "-c", ROOT_SCRIPT, "sh", operation])
+        if result == 0:
+            if installing:
+                self.state["apt"].add("winehq-stable")
+            else:
+                self.state["apt"].discard("winehq-stable")
+        GLib.idle_add(self.refresh_wine_status)
+        GLib.idle_add(self.finished, [] if result == 0 else ["Wine Stable"])
+
+    def on_install_nvidia(self, *_):
+        if not self.nvidia_detected:
+            return
+        dialog = Adw.MessageDialog(transient_for=self, heading="Install NVIDIA driver?",
+                                   body="Lumora will ask Ubuntu to install the recommended proprietary graphics driver for detected NVIDIA hardware. Keep your computer connected to the internet. A restart may be required.")
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("install", "Install driver")
+        dialog.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("install")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", self.on_driver_confirm)
+        dialog.present()
+
+    def on_driver_confirm(self, dialog, response):
+        if response != "install":
+            return
+        self.task_kind = "driver"
+        self.from_welcome = False
+        self.stack.set_visible_child_name("progress")
+        self.running = True
+        self.bar.set_visible(True)
+        GLib.timeout_add(120, self.pulse)
+        threading.Thread(target=self.driver_worker, daemon=True).start()
+
+    def driver_worker(self):
+        result = self.run(["pkexec", "sh", "-c", ROOT_SCRIPT, "sh", "driver-install"])
+        GLib.idle_add(self.finished, [] if result == 0 else ["NVIDIA driver installation"])
+
+    def launch_settings(self, panel, fallback):
+        for cmd in (["gnome-control-center", panel], ["gnome-control-center", fallback]):
+            if shutil.which(cmd[0]):
+                subprocess.Popen(cmd)
+                return
+        dialog = Adw.MessageDialog(transient_for=self, heading="Settings unavailable",
+                                   body="GNOME Settings could not be found on this system.")
+        dialog.add_response("ok", "OK")
+        dialog.present()
+
+    def on_continue(self, *_):
+        chosen = set()
+        for check, pack in self.pack_checks:
+            if check.get_active():
+                chosen.update(pack.get("items", []))
+        if chosen:
+            for r in self.rows:
+                if not r.installed:
+                    r.widget.set_active(r.item["name"] in chosen)
+        self.stack.set_visible_child_name("choose")
+
+    # ---------- page 1: choose ----------
+    def build_choose(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+
+        self.search = Gtk.SearchEntry(placeholder_text="Search all apps",
+                                      margin_top=8, margin_start=12, margin_end=12)
+        self.search.connect("search-changed", self.on_search)
+        box.append(self.search)
+
+        page = Adw.PreferencesPage(vexpand=True)
+        group = Adw.PreferencesGroup(
+            title=GLib.markup_escape_text(self.catalog.get("title", "Choose your software")),
+            description=GLib.markup_escape_text(self.catalog.get("intro", "")),
+        )
+        for cat_data in self.catalog.get("categories", []):
+            exp = Adw.ExpanderRow(title=GLib.markup_escape_text(cat_data["name"]))
+            if cat_data.get("icon"):
+                exp.set_icon_name(cat_data["icon"])
+            cat = Cat(exp, cat_data["name"])
+            for item in cat_data.get("items", []):
+                installed = is_installed(item, self.state)
+                base = item.get("description", "")
+                w = Adw.SwitchRow(title=GLib.markup_escape_text(item["name"]))
+                w.set_subtitle(GLib.markup_escape_text(
+                    base + (" (installed)" if installed else "")))
+                w.set_active(installed)
+                r = Row(w, item, installed, base, cat)
+                w.connect("notify::active", self.on_toggle, r)
+                exp.add_row(w)
+                cat.rows.append(r)
+                self.rows.append(r)
+            self.cats.append(cat)
+            group.add(exp)
+            self.update_cat(cat)
+        page.add(group)
+        box.append(page)
+
+        bar = Gtk.Box(spacing=12, margin_top=12, margin_bottom=12,
+                      margin_start=12, margin_end=12, halign=Gtk.Align.END)
+        skip = Gtk.Button(label="Skip for now")
+        skip.connect("clicked", self.on_skip)
+        self.apply_btn = Gtk.Button(label="Apply changes")
+        self.apply_btn.add_css_class("suggested-action")
+        self.apply_btn.set_sensitive(False)
+        self.apply_btn.connect("clicked", self.on_apply)
+        bar.append(skip)
+        bar.append(self.apply_btn)
+        box.append(bar)
+        return box
+
+    def pending(self):
+        to_install = [r for r in self.rows if r.widget.get_active() and not r.installed]
+        to_remove = [r for r in self.rows if not r.widget.get_active() and r.installed]
+        return to_install, to_remove
+
+    def update_cat(self, cat):
+        total = len(cat.rows)
+        changes = sum(1 for r in cat.rows if r.widget.get_active() != r.installed)
+        text = f"{total} apps"
+        if changes:
+            text += f" · {changes} change" + ("s" if changes != 1 else "")
+        cat.expander.set_subtitle(text)
+
+    def on_toggle(self, widget, _pspec, r):
+        active = widget.get_active()
+        if active and not r.installed:
+            note = " (will be installed)"
+        elif not active and r.installed:
+            note = " (will be removed)"
+        elif r.installed:
+            note = " (installed)"
+        else:
+            note = ""
+        widget.set_subtitle(GLib.markup_escape_text(r.base + note))
+        self.update_cat(r.cat)
+        add, rem = self.pending()
+        n = len(add) + len(rem)
+        self.apply_btn.set_sensitive(n > 0)
+        self.apply_btn.set_label(f"Apply changes ({n})" if n else "Apply changes")
+
+    def on_search(self, entry):
+        text = entry.get_text().strip().lower()
+        for cat in self.cats:
+            shown = 0
+            for r in cat.rows:
+                vis = (text in r.search) if text else True
+                r.widget.set_visible(vis)
+                shown += vis
+            cat.expander.set_visible(shown > 0)
+            cat.expander.set_expanded(bool(text) and shown > 0)
+
+    def on_skip(self, *_):
+        mark_done()
+        self.close()
+
+    # ---------- page 2: progress / result ----------
+    def build_progress(self):
+        self.status_page = Adw.StatusPage(icon_name="emblem-synchronizing-symbolic",
+                                          title="Setting things up",
+                                          description="This can take a few minutes. "
+                                                      "You can keep using your computer.")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.bar = Gtk.ProgressBar()
+        box.append(self.bar)
+
+        self.log_view = Gtk.TextView(editable=False, monospace=True, cursor_visible=False,
+                                     wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        scroll = Gtk.ScrolledWindow(min_content_height=220)
+        scroll.set_child(self.log_view)
+        self.details = Gtk.Expander(label="Show details")
+        self.details.set_child(scroll)
+        box.append(self.details)
+
+        self.close_btn = Gtk.Button(label="Done", halign=Gtk.Align.CENTER, visible=False)
+        self.close_btn.add_css_class("pill")
+        self.close_btn.add_css_class("suggested-action")
+        self.close_btn.connect("clicked", lambda *_: self.close())
+        box.append(self.close_btn)
+
+        clamp = Adw.Clamp(maximum_size=560)
+        clamp.set_child(box)
+        self.status_page.set_child(clamp)
+        return self.status_page
+
+    def append_log(self, text):
+        buf = self.log_view.get_buffer()
+        buf.insert(buf.get_end_iter(), text)
+        mark = buf.create_mark(None, buf.get_end_iter(), False)
+        self.log_view.scroll_to_mark(mark, 0.0, False, 0.0, 0.0)
+        buf.delete_mark(mark)
+        return False
+
+    def log(self, text):
+        GLib.idle_add(self.append_log, text)
+
+    def pulse(self):
+        self.bar.pulse()
+        return self.running
+
+    # ---------- applying ----------
+    def on_apply(self, *_):
+        to_install, to_remove = self.pending()
+        if not to_remove:
+            self.start(to_install, to_remove)
+            return
+        names = ", ".join(r.item["name"] for r in to_remove)
+        dialog = Gtk.AlertDialog()
+        dialog.set_message("Remove software?")
+        dialog.set_detail(f"These will be uninstalled: {names}.\n"
+                          "Your personal files are not deleted, but data kept "
+                          "inside Flatpak or snap apps may be.")
+        dialog.set_buttons(["Cancel", "Apply changes"])
+        dialog.set_cancel_button(0)
+        dialog.set_default_button(1)
+        dialog.choose(self, None, self.on_confirm, (to_install, to_remove))
+
+    def on_confirm(self, dialog, result, data):
+        try:
+            choice = dialog.choose_finish(result)
+        except GLib.Error:
+            return
+        if choice == 1:
+            self.start(*data)
+
+    def start(self, to_install, to_remove):
+        self.task_kind = "software"
+        self.from_welcome = False
+        self.stack.set_visible_child_name("progress")
+        self.running = True
+        GLib.timeout_add(120, self.pulse)
+        threading.Thread(target=self.worker, args=(to_install, to_remove),
+                         daemon=True).start()
+
+    def run(self, cmd):
+        shown = " ".join(cmd[:6]) + (" ..." if len(cmd) > 6 else "")
+        self.log("$ " + shown + "\n")
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True)
+        except FileNotFoundError:
+            self.log(f"Command not found: {cmd[0]}\n")
+            return 127
+        for line in p.stdout:
+            self.log(line)
+        return p.wait()
+
+    def worker(self, to_install, to_remove):
+        failures = []
+        root_ops = []
+        flat_install, flat_remove = [], []
+
+        for r in to_install:
+            it = r.item
+            if it["type"] == "apt":
+                root_ops.append("apt-install:" + " ".join(it["packages"]))
+            elif it["type"] == "snap":
+                root_ops.append("snap-install:" + it["snap"])
+            elif it["type"] == "flatpak":
+                flat_install.append(it)
+        for r in to_remove:
+            it = r.item
+            if it["type"] == "apt":
+                root_ops.append("apt-remove:" + " ".join(it["packages"]))
+            elif it["type"] == "snap":
+                root_ops.append("snap-remove:" + it["snap"])
+            elif it["type"] == "flatpak":
+                flat_remove.append(it)
+
+        if root_ops:
+            if self.run(["pkexec", "sh", "-c", ROOT_SCRIPT, "sh", *root_ops]) != 0:
+                failures.append("some system or snap packages")
+
+        if flat_install or flat_remove:
+            if not shutil.which("flatpak"):
+                self.log("Flatpak is not installed, skipping Flatpak apps.\n")
+                failures.append("Flatpak apps")
+            else:
+                if flat_install:
+                    self.run(["flatpak", "remote-add", "--if-not-exists",
+                              "flathub", FLATHUB_URL])
+                for it in flat_install:
+                    if self.run(["flatpak", "install", "-y", "--noninteractive",
+                                 "flathub", it["id"]]) != 0:
+                        failures.append(it["name"])
+                for it in flat_remove:
+                    if self.run(["flatpak", "uninstall", "-y", "--noninteractive",
+                                 it["id"]]) != 0:
+                        failures.append(it["name"])
+        GLib.idle_add(self.finished, failures)
+
+    def finished(self, failures):
+        self.running = False
+        self.bar.set_visible(False)
+        if failures:
+            self.status_page.set_icon_name("dialog-warning-symbolic")
+            self.status_page.set_title("Almost there")
+            self.status_page.set_description(
+                "These didn't finish: " + ", ".join(failures)
+                + ". Check your internet connection and try again from Lumora Welcome.")
+            self.details.set_expanded(True)
+        else:
+            self.status_page.set_icon_name("emblem-ok-symbolic")
+            self.status_page.set_title("You're all set")
+            if self.task_kind == "driver":
+                self.status_page.set_description(
+                    "The recommended graphics driver installation finished. Restart your computer if prompted, then check that the driver is active.")
+            elif self.task_kind == "wine":
+                self.status_page.set_description(
+                    "Wine Stable has been installed. You can now run many compatible Windows applications on Lumora.")
+            elif self.task_kind == "wine-remove":
+                self.status_page.set_description(
+                    "The winehq-stable package has been removed. Some supporting dependencies may remain and can be reviewed with your package manager.")
+            else:
+                self.status_page.set_description(
+                    "Your apps are in the app grid. Open Lumora Welcome Center any time "
+                    "to add or remove software.")
+        self.close_btn.set_visible(True)
+        mark_done()
+        return False
+
+
+class App(Adw.Application):
+    def __init__(self, first_run):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.first_run = first_run
+
+    def do_activate(self):
+        if self.first_run and os.path.exists(DONE_FILE):
+            self.quit()
+            return
+        try:
+            catalog = load_catalog()
+        except Exception as exc:
+            print(f"lumora-welcome: cannot read {DATA_FILE}: {exc}", file=sys.stderr)
+            self.quit()
+            return
+        Window(self, catalog, self.first_run).present()
+
+
+def main():
+    first_run = "--first-run" in sys.argv
+    argv = [a for a in sys.argv if a != "--first-run"]
+    return App(first_run).run(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

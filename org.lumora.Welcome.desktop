@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Lumora Welcome
+Comment=Set up Lumora, explore your desktop, install drivers and software
+Exec=lumora-welcome
+Icon=org.lumora.Welcome
+Terminal=false
+Categories=System;Settings;

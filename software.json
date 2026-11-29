@@ -1,0 +1,478 @@
+{
+  "title": "Choose your software",
+  "intro": "Switch on what you'd like to install, or switch off something installed to remove it. Then press Apply.",
+  "categories": [
+    {
+      "name": "Browsers",
+      "items": [
+        {
+          "name": "Firefox",
+          "description": "Mozilla's web browser",
+          "type": "snap",
+          "snap": "firefox"
+        },
+        {
+          "name": "Chromium",
+          "description": "Open-source Chrome base",
+          "type": "flatpak",
+          "id": "org.chromium.Chromium"
+        },
+        {
+          "name": "Google Chrome",
+          "description": "Google's browser",
+          "type": "flatpak",
+          "id": "com.google.Chrome"
+        },
+        {
+          "name": "Brave",
+          "description": "Privacy-focused, built-in ad blocking",
+          "type": "flatpak",
+          "id": "com.brave.Browser"
+        },
+        {
+          "name": "Vivaldi",
+          "description": "Highly customizable browser",
+          "type": "flatpak",
+          "id": "com.vivaldi.Vivaldi"
+        },
+        {
+          "name": "Microsoft Edge",
+          "description": "Microsoft's browser",
+          "type": "flatpak",
+          "id": "com.microsoft.Edge"
+        },
+        {
+          "name": "Opera",
+          "description": "Browser with built-in VPN and sidebar",
+          "type": "flatpak",
+          "id": "com.opera.Opera"
+        },
+        {
+          "name": "LibreWolf",
+          "description": "Hardened, privacy-first Firefox fork",
+          "type": "flatpak",
+          "id": "io.gitlab.librewolf-community"
+        },
+        {
+          "name": "Floorp",
+          "description": "Customizable Firefox-based browser",
+          "type": "flatpak",
+          "id": "one.ablaze.floorp"
+        },
+        {
+          "name": "Zen Browser",
+          "description": "Calm, focused Firefox-based browser",
+          "type": "flatpak",
+          "id": "app.zen_browser.zen"
+        },
+        {
+          "name": "Tor Browser",
+          "description": "Anonymous browsing over Tor",
+          "type": "flatpak",
+          "id": "org.torproject.torbrowser-launcher"
+        }
+      ],
+      "icon": "web-browser-symbolic"
+    },
+    {
+      "name": "Office and Productivity",
+      "items": [
+        {
+          "name": "LibreOffice",
+          "description": "Full office suite",
+          "type": "apt",
+          "packages": [
+            "libreoffice"
+          ]
+        },
+        {
+          "name": "OnlyOffice",
+          "description": "Office suite with good Microsoft file support",
+          "type": "flatpak",
+          "id": "org.onlyoffice.desktopeditors"
+        },
+        {
+          "name": "Thunderbird",
+          "description": "Email client",
+          "type": "flatpak",
+          "id": "org.mozilla.Thunderbird"
+        },
+        {
+          "name": "Obsidian",
+          "description": "Linked notes in Markdown",
+          "type": "flatpak",
+          "id": "md.obsidian.Obsidian"
+        },
+        {
+          "name": "Joplin",
+          "description": "Notes and to-do lists with sync",
+          "type": "flatpak",
+          "id": "net.cozic.joplin_desktop"
+        },
+        {
+          "name": "Bitwarden",
+          "description": "Password manager",
+          "type": "flatpak",
+          "id": "com.bitwarden.desktop"
+        }
+      ],
+      "icon": "x-office-document-symbolic"
+    },
+    {
+      "name": "Media and Creative",
+      "items": [
+        {
+          "name": "VLC",
+          "description": "Plays almost any video or audio file",
+          "type": "apt",
+          "packages": [
+            "vlc"
+          ]
+        },
+        {
+          "name": "mpv",
+          "description": "Lightweight video player",
+          "type": "apt",
+          "packages": [
+            "mpv"
+          ]
+        },
+        {
+          "name": "Spotify",
+          "description": "Music streaming",
+          "type": "flatpak",
+          "id": "com.spotify.Client"
+        },
+        {
+          "name": "Audacity",
+          "description": "Audio recording and editing",
+          "type": "flatpak",
+          "id": "org.audacityteam.Audacity"
+        },
+        {
+          "name": "GIMP",
+          "description": "Image editor",
+          "type": "apt",
+          "packages": [
+            "gimp"
+          ]
+        },
+        {
+          "name": "Krita",
+          "description": "Digital painting",
+          "type": "flatpak",
+          "id": "org.kde.krita"
+        },
+        {
+          "name": "Inkscape",
+          "description": "Vector graphics",
+          "type": "flatpak",
+          "id": "org.inkscape.Inkscape"
+        },
+        {
+          "name": "Blender",
+          "description": "3D creation suite",
+          "type": "flatpak",
+          "id": "org.blender.Blender"
+        },
+        {
+          "name": "Kdenlive",
+          "description": "Video editor",
+          "type": "flatpak",
+          "id": "org.kde.kdenlive"
+        },
+        {
+          "name": "OBS Studio",
+          "description": "Screen recording and streaming",
+          "type": "flatpak",
+          "id": "com.obsproject.Studio"
+        },
+        {
+          "name": "HandBrake",
+          "description": "Video converter",
+          "type": "flatpak",
+          "id": "fr.handbrake.ghb"
+        }
+      ],
+      "icon": "applications-multimedia-symbolic"
+    },
+    {
+      "name": "Gaming",
+      "items": [
+        {
+          "name": "Steam",
+          "description": "Game store and launcher",
+          "type": "flatpak",
+          "id": "com.valvesoftware.Steam"
+        },
+        {
+          "name": "Lutris",
+          "description": "Run games from many platforms",
+          "type": "flatpak",
+          "id": "net.lutris.Lutris"
+        },
+        {
+          "name": "Heroic Games Launcher",
+          "description": "Epic, GOG and Amazon games",
+          "type": "flatpak",
+          "id": "com.heroicgameslauncher.hgl"
+        },
+        {
+          "name": "Bottles",
+          "description": "Run Windows apps and games with Wine",
+          "type": "flatpak",
+          "id": "com.usebottles.bottles"
+        },
+        {
+          "name": "ProtonUp-Qt",
+          "description": "Manage Proton-GE for Steam",
+          "type": "flatpak",
+          "id": "net.davidotek.pupgui2"
+        },
+        {
+          "name": "Prism Launcher",
+          "description": "Minecraft launcher",
+          "type": "flatpak",
+          "id": "org.prismlauncher.PrismLauncher"
+        }
+      ],
+      "icon": "input-gaming-symbolic"
+    },
+    {
+      "name": "Communication",
+      "items": [
+        {
+          "name": "Discord",
+          "description": "Voice and text chat",
+          "type": "flatpak",
+          "id": "com.discordapp.Discord"
+        },
+        {
+          "name": "Telegram",
+          "description": "Messaging",
+          "type": "flatpak",
+          "id": "org.telegram.desktop"
+        },
+        {
+          "name": "Signal",
+          "description": "Private messaging",
+          "type": "flatpak",
+          "id": "org.signal.Signal"
+        },
+        {
+          "name": "Slack",
+          "description": "Team chat",
+          "type": "flatpak",
+          "id": "com.slack.Slack"
+        },
+        {
+          "name": "Element",
+          "description": "Matrix chat client",
+          "type": "flatpak",
+          "id": "im.riot.Riot"
+        },
+        {
+          "name": "Zoom",
+          "description": "Video meetings",
+          "type": "flatpak",
+          "id": "us.zoom.Zoom"
+        }
+      ],
+      "icon": "chat-bubble-text-symbolic"
+    },
+    {
+      "name": "Development",
+      "items": [
+        {
+          "name": "Build tools",
+          "description": "gcc, make and git",
+          "type": "apt",
+          "packages": [
+            "build-essential",
+            "git"
+          ]
+        },
+        {
+          "name": "Visual Studio Code",
+          "description": "Code editor",
+          "type": "flatpak",
+          "id": "com.visualstudio.code"
+        },
+        {
+          "name": "Neovim",
+          "description": "Terminal text editor",
+          "type": "apt",
+          "packages": [
+            "neovim"
+          ]
+        },
+        {
+          "name": "Python tools",
+          "description": "pip and venv",
+          "type": "apt",
+          "packages": [
+            "python3-pip",
+            "python3-venv"
+          ]
+        },
+        {
+          "name": "Node.js",
+          "description": "JavaScript runtime and npm",
+          "type": "apt",
+          "packages": [
+            "nodejs",
+            "npm"
+          ]
+        },
+        {
+          "name": "Docker",
+          "description": "Containers",
+          "type": "apt",
+          "packages": [
+            "docker.io"
+          ]
+        }
+      ],
+      "icon": "utilities-terminal-symbolic"
+    },
+    {
+      "name": "System and Utilities",
+      "items": [
+        {
+          "name": "GNOME Tweaks",
+          "description": "Extra desktop settings",
+          "type": "apt",
+          "packages": [
+            "gnome-tweaks"
+          ]
+        },
+        {
+          "name": "Flatseal",
+          "description": "Manage Flatpak app permissions",
+          "type": "flatpak",
+          "id": "com.github.tchx84.Flatseal"
+        },
+        {
+          "name": "Timeshift",
+          "description": "System snapshots and restore",
+          "type": "apt",
+          "packages": [
+            "timeshift"
+          ]
+        },
+        {
+          "name": "qBittorrent",
+          "description": "Torrent client",
+          "type": "flatpak",
+          "id": "org.qbittorrent.qBittorrent"
+        },
+        {
+          "name": "btop",
+          "description": "Resource monitor for the terminal",
+          "type": "apt",
+          "packages": [
+            "btop"
+          ]
+        },
+        {
+          "name": "htop",
+          "description": "Process viewer for the terminal",
+          "type": "apt",
+          "packages": [
+            "htop"
+          ]
+        },
+        {
+          "name": "Fastfetch",
+          "description": "Show system info in the terminal",
+          "type": "apt",
+          "packages": [
+            "fastfetch"
+          ]
+        }
+      ],
+      "icon": "applications-system-symbolic"
+    },
+    {
+      "name": "Windows compatibility",
+      "icon": "applications-games-symbolic",
+      "items": [
+        {
+          "name": "Wine (Stable)",
+          "description": "Run many Windows applications on Linux. Uses your configured WineHQ repository.",
+          "type": "apt",
+          "packages": [
+            "winehq-stable"
+          ]
+        }
+      ]
+    }
+  ],
+  "welcome_title": "Welcome to Lumora",
+  "welcome_text": "Let's get your system set up. Pick a starter pack, or choose your apps one by one. Nothing is installed until you say so, and you can change it all later.",
+  "packs": [
+    {
+      "name": "Everyday",
+      "icon": "user-home-symbolic",
+      "description": "Office suite, email, media player and a password manager",
+      "items": [
+        "LibreOffice",
+        "Thunderbird",
+        "VLC",
+        "Bitwarden",
+        "Firefox"
+      ]
+    },
+    {
+      "name": "Gaming",
+      "icon": "applications-games-symbolic",
+      "description": "Steam, game launchers and Discord",
+      "items": [
+        "Steam",
+        "Lutris",
+        "Heroic Games Launcher",
+        "Bottles",
+        "ProtonUp-Qt",
+        "Discord"
+      ]
+    },
+    {
+      "name": "Creator",
+      "icon": "applications-graphics-symbolic",
+      "description": "Image, video, 3D and audio tools",
+      "items": [
+        "GIMP",
+        "Krita",
+        "Inkscape",
+        "Blender",
+        "Kdenlive",
+        "OBS Studio",
+        "Audacity"
+      ]
+    },
+    {
+      "name": "Developer",
+      "icon": "utilities-terminal-symbolic",
+      "description": "Compilers, a code editor and common runtimes",
+      "items": [
+        "Build tools",
+        "Visual Studio Code",
+        "Neovim",
+        "Python tools",
+        "Node.js",
+        "Docker"
+      ]
+    },
+    {
+      "name": "Privacy",
+      "icon": "security-high-symbolic",
+      "description": "Privacy-minded browser, messaging and passwords",
+      "items": [
+        "Brave",
+        "Signal",
+        "Bitwarden",
+        "Tor Browser"
+      ]
+    }
+  ]
+}
