@@ -8,12 +8,13 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 here=$(dirname "$0")
 
-apt-get install -y python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 flatpak policykit-1 2>/dev/null \
-  || apt-get install -y python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 flatpak polkitd pkexec
+apt-get install -y python3-pyside6.qtwidgets flatpak policykit-1 2>/dev/null \
+  || apt-get install -y python3-pyside6.qtwidgets flatpak polkitd pkexec
 
 install -Dm755 "$here/lumora-welcome" /usr/bin/lumora-welcome
 install -Dm755 "$here/lumora-layout" /usr/bin/lumora-layout
 install -Dm644 "$here/software.json" /usr/share/lumora-welcome/software.json
+install -Dm644 "$here/config.json" /etc/lumora-welcome/config.json
 # Lumora leaf mark used in the Welcome main menu.
 if [ -f "$here/logo.png" ]; then
   install -Dm644 "$here/logo.png" /usr/share/lumora-welcome/logo.png
@@ -38,7 +39,3 @@ for preview in "$here"/layouts/*.png; do
   [ -f "$preview" ] || continue
   install -Dm644 "$preview" "/usr/share/lumora-welcome/layouts/$(basename "$preview")"
 done
-# System extensions must be readable/traversable by the logged-in GNOME user.
-if [ -d /usr/share/gnome-shell/extensions ]; then
-  chmod -R a+rX /usr/share/gnome-shell/extensions
-fi
